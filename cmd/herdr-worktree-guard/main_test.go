@@ -146,7 +146,7 @@ func TestPluginManifestAndOpenScriptCompatibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(manifest)
-	for _, want := range []string{`placement = "overlay"`, `command = ["scripts/open-guard.sh"]`, `command = ["bin/herdr-worktree-guard", "tui"]`} {
+	for _, want := range []string{`placement = "overlay"`, `command = ["./scripts/open-guard.sh"]`, `command = ["./bin/herdr-worktree-guard", "tui"]`} {
 		if !strings.Contains(text, want) {
 			t.Errorf("manifest missing %s", want)
 		}

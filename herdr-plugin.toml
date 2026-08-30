@@ -9,13 +9,13 @@ description = "Conservative ownership tracking and cleanup for Git worktrees use
 id = "open-worktree-guard"
 title = "Worktree Guard: open"
 contexts = ["pane", "workspace"]
-command = ["scripts/open-guard.sh"]
+command = ["./scripts/open-guard.sh"]
 
 [[panes]]
 id = "worktree-guard-tui"
 title = "Worktree Guard"
 placement = "overlay"
-command = ["bin/herdr-worktree-guard", "tui"]
+command = ["./bin/herdr-worktree-guard", "tui"]
 
 [[build]]
 command = ["bash", "scripts/build.sh"]
