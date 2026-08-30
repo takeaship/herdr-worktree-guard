@@ -30,10 +30,17 @@ func (e usageError) Error() string { return e.message }
 
 type app struct {
 	out, err io.Writer
-	store    store.Store
+	store    stateStore
+	storeDir string
 	git      gitx.Client
 	herdr    herdr.Client
 	now      func() time.Time
+}
+
+type stateStore interface {
+	Load() (model.State, error)
+	WithLock(func(*model.State) error) error
+	WithLockSave(func(*model.State) error) error
 }
 
 func main() {
@@ -43,7 +50,7 @@ func main() {
 		os.Exit(1)
 	}
 	r := runner.Exec{}
-	a := app{os.Stdout, os.Stderr, store.Store{Dir: dir}, gitx.Client{Run: r}, herdr.Client{Run: r}, time.Now}
+	a := app{os.Stdout, os.Stderr, store.Store{Dir: dir}, dir, gitx.Client{Run: r}, herdr.Client{Run: r}, time.Now}
 	if err := a.run(os.Args[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		var usage usageError
@@ -137,6 +144,7 @@ func (a app) track(args []string) error {
 	if len(wts) == 0 {
 		return errors.New("repository has no worktree records")
 	}
+	repo = wts[0].Path
 	if filepath.Clean(wts[0].Path) == filepath.Clean(path) {
 		return errors.New("refusing to track the primary checkout")
 	}
@@ -173,10 +181,18 @@ func (a app) track(args []string) error {
 		return fmt.Errorf("invalid base %q: %w", *base, err)
 	}
 	now := a.now().UTC()
-	entry := model.Entry{Task: *task, Summary: *summary, RepoRoot: repo, CommonDir: common, Worktree: path, Branch: branch, Head: head, Base: *base, WorkspaceID: os.Getenv("HERDR_WORKSPACE_ID"), PaneID: os.Getenv("HERDR_PANE_ID"), TrackedAt: now, UpdatedAt: now}
-	if agents, e := a.herdr.Agents(); e == nil {
+	entry := model.Entry{Task: *task, Summary: *summary, RepoRoot: repo, CommonDir: common, Worktree: path, Branch: branch, Head: head, Base: *base, WorkspaceID: os.Getenv("HERDR_WORKSPACE_ID"), PaneID: os.Getenv("HERDR_PANE_ID"), HerdrSocket: os.Getenv("HERDR_SOCKET_PATH"), TrackedAt: now, UpdatedAt: now}
+	live := a.herdr.AllLive()
+	if current, ok := herdr.CurrentSession(live.Sessions); ok {
+		entry.HerdrSession = current.Name
+		entry.HerdrSocket = current.SocketPath
+	}
+	if live.Available {
 		var matches []herdr.Agent
-		for _, agent := range agents {
+		for _, agent := range live.Agents {
+			if entry.HerdrSocket != "" && !herdr.SamePath(agent.HerdrSocket, entry.HerdrSocket) {
+				continue
+			}
 			agentInWorktree := herdr.SamePath(agent.CWD, path) || herdr.SamePath(agent.ForegroundCWD, path)
 			if entry.PaneID != "" && agent.PaneID == entry.PaneID && agentInWorktree {
 				matches = []herdr.Agent{agent}
@@ -196,7 +212,12 @@ func (a app) track(args []string) error {
 			}
 		}
 	}
-	return a.store.WithLock(func(state *model.State) error {
+	return a.persistEntry(path, entry)
+}
+
+func (a app) persistEntry(path string, entry model.Entry) error {
+	locked := false
+	err := a.store.WithLock(func(state *model.State) error {
 		for _, e := range state.Entries {
 			if e.Task == entry.Task {
 				return fmt.Errorf("task %q is already tracked", entry.Task)
@@ -208,10 +229,22 @@ func (a app) track(args []string) error {
 		if err := a.git.Lock(path, guard.ExpectedLock(entry.Task)); err != nil {
 			return fmt.Errorf("lock worktree: %w", err)
 		}
+		locked = true
 		state.Entries = append(state.Entries, entry)
-		fmt.Fprintf(a.out, "tracked %s at %s\n", entry.Task, entry.Worktree)
 		return nil
 	})
+	if err != nil && locked {
+		return errors.Join(err, func() error {
+			if unlockErr := a.git.Unlock(path); unlockErr != nil {
+				return fmt.Errorf("rollback worktree lock: %w", unlockErr)
+			}
+			return nil
+		}())
+	}
+	if err == nil {
+		fmt.Fprintf(a.out, "tracked %s at %s\n", entry.Task, entry.Worktree)
+	}
+	return err
 }
 
 type report struct {
@@ -220,13 +253,15 @@ type report struct {
 }
 
 func (a app) reconcile(state model.State, older time.Duration) report {
-	agents, ae := a.herdr.Agents()
-	workspaces, we := a.herdr.Workspaces()
-	live := guard.Live{Agents: agents, Workspaces: workspaces, Available: ae == nil && we == nil}
+	live := a.herdr.AllLive()
 	rep := report{Tasks: []guard.Status{}, Orphans: []guard.Orphan{}}
 	byRepo := map[string][]gitx.Worktree{}
 	known := map[string]bool{}
-	for _, e := range state.Entries {
+	knownEntries := append([]model.Entry{}, state.Entries...)
+	for _, tombstone := range state.Tombstones {
+		knownEntries = append(knownEntries, tombstone.Entry)
+	}
+	for _, e := range knownEntries {
 		if _, ok := byRepo[e.RepoRoot]; !ok {
 			w, err := a.git.Worktrees(e.RepoRoot)
 			if err == nil {
@@ -236,6 +271,8 @@ func (a app) reconcile(state model.State, older time.Duration) report {
 				byRepo[e.RepoRoot] = nil
 			}
 		}
+	}
+	for _, e := range state.Entries {
 		clean, ce := a.git.Clean(e.Worktree)
 		currentHead := ""
 		for _, wt := range byRepo[e.RepoRoot] {
@@ -316,33 +353,35 @@ func (a app) focus(args []string) error {
 	if err != nil {
 		return err
 	}
-	agents, agentErr := a.herdr.Agents()
-	if agentErr == nil && e.AgentSession != "" {
+	live := a.herdr.AllLive()
+	if !live.Available {
+		return errors.New("one or more running Herdr sessions could not be queried")
+	}
+	if e.HerdrSocket == "" {
+		return errors.New("tracked task has no exact Herdr session identity; refusing to guess")
+	}
+	if e.AgentSession != "" {
 		var matches []herdr.Agent
-		for _, x := range agents {
-			if x.Session.Value == e.AgentSession {
+		for _, x := range live.Agents {
+			if herdr.SamePath(x.HerdrSocket, e.HerdrSocket) && x.Session.Value == e.AgentSession {
 				matches = append(matches, x)
 			}
 		}
 		if len(matches) == 1 {
-			return a.herdr.FocusAgent(matches[0].PaneID)
+			return a.herdr.FocusAgent(e.HerdrSocket, matches[0].PaneID)
 		}
 		if len(matches) > 1 {
 			return errors.New("multiple live agents match the recorded session")
 		}
 	}
-	workspaces, wsErr := a.herdr.Workspaces()
-	if wsErr != nil {
-		return fmt.Errorf("Herdr unavailable: %w", wsErr)
-	}
 	matches := 0
-	for _, w := range workspaces {
-		if w.ID == e.WorkspaceID {
+	for _, w := range live.Workspaces {
+		if herdr.SamePath(w.HerdrSocket, e.HerdrSocket) && w.ID == e.WorkspaceID {
 			matches++
 		}
 	}
 	if matches == 1 {
-		return a.herdr.FocusWorkspace(e.WorkspaceID)
+		return a.herdr.FocusWorkspace(e.HerdrSocket, e.WorkspaceID)
 	}
 	return errors.New("no unique recorded live workspace or agent; refusing to guess")
 }
@@ -372,7 +411,7 @@ func (a app) gc(args []string) error {
 	f := flags("gc")
 	dry := f.Bool("dry-run", false, "preview only")
 	apply := f.Bool("apply", false, "remove eligible worktrees")
-	older := f.String("older-than", "24h", "minimum done age")
+	older := f.String("older-than", "336h", "minimum done age")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
@@ -390,8 +429,9 @@ func (a app) gc(args []string) error {
 		*dry = true
 	}
 	_ = dry
-	return a.store.WithLock(func(state *model.State) error {
+	return a.store.WithLockSave(func(state *model.State) error {
 		rep := a.reconcile(*state, duration)
+		var operationErrors []error
 		for _, s := range rep.Tasks {
 			if !s.Eligible() {
 				fmt.Fprintf(a.out, "KEEP %s: %s\n", s.Entry.Task, strings.Join(s.Reasons, "; "))
@@ -402,14 +442,17 @@ func (a app) gc(args []string) error {
 				continue
 			}
 			if err := a.git.Unlock(s.Entry.Worktree); err != nil {
-				return fmt.Errorf("unlock %s: %w", s.Entry.Task, err)
+				operationErrors = append(operationErrors, fmt.Errorf("unlock %s: %w", s.Entry.Task, err))
+				continue
 			}
 			if err := a.git.Remove(s.Entry.RepoRoot, s.Entry.Worktree); err != nil {
 				lockErr := a.git.Lock(s.Entry.Worktree, guard.ExpectedLock(s.Entry.Task))
 				if lockErr != nil {
-					return fmt.Errorf("remove failed (%v) and re-lock failed (%v)", err, lockErr)
+					operationErrors = append(operationErrors, fmt.Errorf("remove %s failed (%v) and re-lock failed (%v)", s.Entry.Task, err, lockErr))
+					continue
 				}
-				return fmt.Errorf("remove %s failed; worktree re-locked: %w", s.Entry.Task, err)
+				operationErrors = append(operationErrors, fmt.Errorf("remove %s failed; worktree re-locked: %w", s.Entry.Task, err))
+				continue
 			}
 			now := a.now().UTC()
 			state.Tombstones = append(state.Tombstones, model.Tombstone{Entry: s.Entry, RemovedAt: now})
@@ -421,7 +464,7 @@ func (a app) gc(args []string) error {
 			}
 			fmt.Fprintf(a.out, "REMOVED %s: %s\n", s.Entry.Task, s.Entry.Worktree)
 		}
-		return nil
+		return errors.Join(operationErrors...)
 	})
 }
 
@@ -429,7 +472,7 @@ func (a app) doctor(args []string) error {
 	if len(args) != 0 {
 		return errors.New("doctor takes no arguments")
 	}
-	fmt.Fprintf(a.out, "herdr-worktree-guard %s\nstate: %s\n", version, a.store.Dir)
+	fmt.Fprintf(a.out, "herdr-worktree-guard %s\nstate: %s\n", version, a.storeDir)
 	healthy := true
 	for _, tool := range []string{"git", "herdr"} {
 		out, err := runner.Exec{}.Run(tool, "--version")
@@ -465,7 +508,7 @@ func (a app) tui(args []string) error {
 		if err != nil {
 			return err
 		}
-		rep := a.reconcile(s, 24*time.Hour)
+		rep := a.reconcile(s, 336*time.Hour)
 		for i, x := range rep.Tasks {
 			fmt.Fprintf(a.out, "%2d  %-16s %-8s %s\n", i+1, x.Entry.Task, x.Herdr, x.Entry.Summary)
 		}

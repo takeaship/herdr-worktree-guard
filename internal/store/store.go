@@ -17,9 +17,6 @@ func DefaultDir() (string, error) {
 	if value := os.Getenv("HERDR_WORKTREE_GUARD_STATE_DIR"); value != "" {
 		return value, nil
 	}
-	if value := os.Getenv("HERDR_PLUGIN_STATE_DIR"); value != "" {
-		return value, nil
-	}
 	if value := os.Getenv("XDG_STATE_HOME"); value != "" {
 		return filepath.Join(value, "herdr-worktree-guard"), nil
 	}
@@ -31,6 +28,15 @@ func DefaultDir() (string, error) {
 }
 
 func (s Store) WithLock(fn func(*model.State) error) error {
+	return s.withLock(fn, false)
+}
+
+// WithLockSave persists state changes even when fn reports an operational error.
+func (s Store) WithLockSave(fn func(*model.State) error) error {
+	return s.withLock(fn, true)
+}
+
+func (s Store) withLock(fn func(*model.State) error, saveOnError bool) error {
 	if err := os.MkdirAll(s.Dir, 0700); err != nil {
 		return err
 	}
@@ -47,10 +53,11 @@ func (s Store) WithLock(fn func(*model.State) error) error {
 	if err != nil {
 		return err
 	}
-	if err := fn(&state); err != nil {
-		return err
+	operationErr := fn(&state)
+	if operationErr != nil && !saveOnError {
+		return operationErr
 	}
-	return s.Save(state)
+	return errors.Join(operationErr, s.Save(state))
 }
 
 func (s Store) Load() (model.State, error) {

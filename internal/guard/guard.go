@@ -2,7 +2,6 @@ package guard
 
 import (
 	"fmt"
-	"path/filepath"
 	"sort"
 	"time"
 
@@ -13,11 +12,7 @@ import (
 
 const LockPrefix = "herdr-worktree-guard task="
 
-type Live struct {
-	Workspaces []herdr.Workspace
-	Agents     []herdr.Agent
-	Available  bool
-}
+type Live = herdr.Live
 type Status struct {
 	Entry                                                               model.Entry `json:"entry"`
 	Present, Linked, Clean, Merged, LiveWorkspace, LiveAgent, OwnedLock bool
@@ -45,13 +40,15 @@ func Evaluate(entry model.Entry, worktrees []gitx.Worktree, live Live, now time.
 	if live.Available {
 		s.Herdr = "inactive"
 		for _, w := range live.Workspaces {
-			if (w.ID == entry.WorkspaceID && entry.WorkspaceID != "") || (w.Worktree != nil && herdr.SamePath(w.Worktree.CheckoutPath, entry.Worktree)) {
+			recordedID := w.ID == entry.WorkspaceID && entry.WorkspaceID != "" && sameSession(entry.HerdrSession, entry.HerdrSocket, w.HerdrSession, w.HerdrSocket)
+			if recordedID || (w.Worktree != nil && herdr.SamePath(w.Worktree.CheckoutPath, entry.Worktree)) {
 				s.LiveWorkspace = true
 				s.Herdr = "live"
 			}
 		}
 		for _, a := range live.Agents {
-			if (entry.AgentSession != "" && a.Session.Value == entry.AgentSession) || herdr.SamePath(a.CWD, entry.Worktree) || herdr.SamePath(a.ForegroundCWD, entry.Worktree) {
+			recordedAgent := entry.AgentSession != "" && a.Session.Value == entry.AgentSession && sameSession(entry.HerdrSession, entry.HerdrSocket, a.HerdrSession, a.HerdrSocket)
+			if recordedAgent || herdr.SamePath(a.CWD, entry.Worktree) || herdr.SamePath(a.ForegroundCWD, entry.Worktree) {
 				s.LiveAgent = true
 				s.Herdr = "live"
 			}
@@ -96,9 +93,13 @@ func Evaluate(entry model.Entry, worktrees []gitx.Worktree, live Live, now time.
 }
 func (s Status) Eligible() bool { return len(s.Reasons) == 0 }
 func same(a, b string) bool {
-	aa, e1 := filepath.Abs(a)
-	bb, e2 := filepath.Abs(b)
-	return e1 == nil && e2 == nil && filepath.Clean(aa) == filepath.Clean(bb)
+	return herdr.SamePath(a, b)
+}
+func sameSession(entryName, entrySocket, liveName, liveSocket string) bool {
+	if entrySocket != "" {
+		return herdr.SamePath(entrySocket, liveSocket)
+	}
+	return entryName != "" && entryName == liveName
 }
 
 func FindOrphans(entries []model.Entry, repo string, worktrees []gitx.Worktree) []Orphan {

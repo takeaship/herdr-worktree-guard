@@ -39,7 +39,8 @@ func TestEvaluateEveryRefusalCondition(t *testing.T) {
 		{"unmerged", func(_ *model.Entry, _ *[]gitx.Worktree, _ *Live, _ *bool, m *bool, _ *bool) { *m = false }},
 		{"workspace", func(e *model.Entry, _ *[]gitx.Worktree, l *Live, _ *bool, _ *bool, _ *bool) {
 			e.WorkspaceID = "w1"
-			l.Workspaces = append(l.Workspaces, herdr.Workspace{ID: "w1"})
+			e.HerdrSocket = "/socket/a"
+			l.Workspaces = append(l.Workspaces, herdr.Workspace{ID: "w1", HerdrSocket: "/socket/a"})
 		}},
 		{"agent", func(e *model.Entry, _ *[]gitx.Worktree, l *Live, _ *bool, _ *bool, _ *bool) {
 			l.Agents = append(l.Agents, herdr.Agent{CWD: e.Worktree})
@@ -61,6 +62,33 @@ func TestEvaluateEveryRefusalCondition(t *testing.T) {
 				t.Fatal("expected refusal")
 			}
 		})
+	}
+}
+
+func TestEvaluateBlocksReopenedWorkspaceAndAnotherSessionAgent(t *testing.T) {
+	e, w, live, now := eligibleFixture()
+	checkout := e.Worktree
+	live.Workspaces = []herdr.Workspace{{ID: "new-id", HerdrSession: "other", HerdrSocket: "/socket/other", Worktree: &struct {
+		CheckoutPath string `json:"checkout_path"`
+	}{CheckoutPath: checkout}}}
+	if status := Evaluate(e, w, live, now, 24*time.Hour, true, true, true); !status.LiveWorkspace || status.Eligible() {
+		t.Fatalf("reopened workspace was not blocked: %#v", status)
+	}
+	live.Workspaces = nil
+	live.Agents = []herdr.Agent{{CWD: e.Worktree, HerdrSession: "other", HerdrSocket: "/socket/other"}}
+	if status := Evaluate(e, w, live, now, 24*time.Hour, true, true, true); !status.LiveAgent || status.Eligible() {
+		t.Fatalf("other-session agent was not blocked: %#v", status)
+	}
+}
+
+func TestSamePathResolvesSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	if !same(dir, link) {
+		t.Fatal("symlink paths should match")
 	}
 }
 

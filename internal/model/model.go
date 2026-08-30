@@ -22,6 +22,8 @@ type Entry struct {
 	WorkspaceID  string     `json:"workspace_id,omitempty"`
 	PaneID       string     `json:"pane_id,omitempty"`
 	AgentSession string     `json:"agent_session,omitempty"`
+	HerdrSession string     `json:"herdr_session,omitempty"`
+	HerdrSocket  string     `json:"herdr_socket,omitempty"`
 	TrackedAt    time.Time  `json:"tracked_at"`
 	UpdatedAt    time.Time  `json:"updated_at"`
 	DoneAt       *time.Time `json:"done_at,omitempty"`

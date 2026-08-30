@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-exec herdr plugin pane open \
+herdr_bin="${HERDR_BIN_PATH:-herdr}"
+
+exec "$herdr_bin" plugin pane open \
   --plugin takeaship.worktree-guard \
   --entrypoint worktree-guard-tui \
-  --placement popup \
-  --width 88% \
-  --height 80% \
-  --workspace "${HERDR_WORKSPACE_ID:?HERDR_WORKSPACE_ID is required}" \
+  --placement overlay \
   --focus
