@@ -1,0 +1,21 @@
+id = "takeaship.worktree-guard"
+name = "Worktree Guard"
+version = "0.1.0"
+min_herdr_version = "0.8.0"
+platforms = ["linux"]
+description = "Conservative ownership tracking and cleanup for Git worktrees used by Herdr agents."
+
+[[actions]]
+id = "open-worktree-guard"
+title = "Worktree Guard: open"
+contexts = ["pane", "workspace"]
+command = ["sh", "-c", "exec \"$HERDR_PLUGIN_ROOT/scripts/open-guard.sh\""]
+
+[[panes]]
+id = "worktree-guard-tui"
+title = "Worktree Guard"
+placement = "popup"
+command = ["sh", "-c", "exec \"$HERDR_PLUGIN_ROOT/bin/herdr-worktree-guard\" tui"]
+
+[[build]]
+command = ["bash", "scripts/build.sh"]
