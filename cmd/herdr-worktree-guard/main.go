@@ -181,38 +181,58 @@ func (a app) track(args []string) error {
 		return fmt.Errorf("invalid base %q: %w", *base, err)
 	}
 	now := a.now().UTC()
-	entry := model.Entry{Task: *task, Summary: *summary, RepoRoot: repo, CommonDir: common, Worktree: path, Branch: branch, Head: head, Base: *base, WorkspaceID: os.Getenv("HERDR_WORKSPACE_ID"), PaneID: os.Getenv("HERDR_PANE_ID"), HerdrSocket: os.Getenv("HERDR_SOCKET_PATH"), TrackedAt: now, UpdatedAt: now}
+	entry := model.Entry{Task: *task, Summary: *summary, RepoRoot: repo, CommonDir: common, Worktree: path, Branch: branch, Head: head, Base: *base, TrackedAt: now, UpdatedAt: now}
 	live := a.herdr.AllLive()
-	if current, ok := herdr.CurrentSession(live.Sessions); ok {
-		entry.HerdrSession = current.Name
-		entry.HerdrSocket = current.SocketPath
-	}
-	if live.Available {
-		var matches []herdr.Agent
-		for _, agent := range live.Agents {
-			if entry.HerdrSocket != "" && !herdr.SamePath(agent.HerdrSocket, entry.HerdrSocket) {
-				continue
-			}
-			agentInWorktree := herdr.SamePath(agent.CWD, path) || herdr.SamePath(agent.ForegroundCWD, path)
-			if entry.PaneID != "" && agent.PaneID == entry.PaneID && agentInWorktree {
-				matches = []herdr.Agent{agent}
-				break
-			}
-			if agentInWorktree {
-				matches = append(matches, agent)
-			}
-		}
-		if len(matches) == 1 {
-			entry.AgentSession = matches[0].Session.Value
-			if entry.WorkspaceID == "" {
-				entry.WorkspaceID = matches[0].WorkspaceID
-			}
-			if entry.PaneID == "" {
-				entry.PaneID = matches[0].PaneID
-			}
-		}
-	}
+	captureOwnership(&entry, live, os.Getenv("HERDR_PANE_ID"), os.Getenv("HERDR_SOCKET_PATH"))
 	return a.persistEntry(path, entry)
+}
+
+func captureOwnership(entry *model.Entry, live herdr.Live, currentPane, currentSocket string) {
+	entry.WorkspaceID = ""
+	entry.PaneID = ""
+	entry.AgentSession = ""
+	entry.HerdrSession = ""
+	entry.HerdrSocket = ""
+	if !live.Available {
+		return
+	}
+	var agents []herdr.Agent
+	for _, agent := range live.Agents {
+		if !herdr.SamePath(agent.CWD, entry.Worktree) && !herdr.SamePath(agent.ForegroundCWD, entry.Worktree) {
+			continue
+		}
+		agents = append(agents, agent)
+		if currentPane != "" && currentSocket != "" && agent.PaneID == currentPane && herdr.SamePath(agent.HerdrSocket, currentSocket) {
+			copyAgentOwnership(entry, agent)
+			return
+		}
+	}
+	if len(agents) == 1 {
+		copyAgentOwnership(entry, agents[0])
+		return
+	}
+	if len(agents) > 1 {
+		return
+	}
+	var workspaces []herdr.Workspace
+	for _, workspace := range live.Workspaces {
+		if workspace.Worktree != nil && herdr.SamePath(workspace.Worktree.CheckoutPath, entry.Worktree) {
+			workspaces = append(workspaces, workspace)
+		}
+	}
+	if len(workspaces) == 1 {
+		entry.WorkspaceID = workspaces[0].ID
+		entry.HerdrSession = workspaces[0].HerdrSession
+		entry.HerdrSocket = workspaces[0].HerdrSocket
+	}
+}
+
+func copyAgentOwnership(entry *model.Entry, agent herdr.Agent) {
+	entry.WorkspaceID = agent.WorkspaceID
+	entry.PaneID = agent.PaneID
+	entry.AgentSession = agent.Session.Value
+	entry.HerdrSession = agent.HerdrSession
+	entry.HerdrSocket = agent.HerdrSocket
 }
 
 func (a app) persistEntry(path string, entry model.Entry) error {
@@ -482,6 +502,19 @@ func (a app) doctor(args []string) error {
 		} else {
 			fmt.Fprintf(a.out, "%s: %s\n", tool, strings.TrimSpace(string(out)))
 		}
+	}
+	live := a.herdr.AllLive()
+	running := 0
+	for _, session := range live.Sessions {
+		if session.Running {
+			running++
+		}
+	}
+	if !live.Available {
+		fmt.Fprintf(a.out, "Herdr sessions: ERROR: one or more running sessions could not be queried\n")
+		healthy = false
+	} else {
+		fmt.Fprintf(a.out, "Herdr sessions: ok (%d running)\n", running)
 	}
 	if s, err := a.store.Load(); err != nil {
 		fmt.Fprintf(a.out, "state health: ERROR: %v\n", err)

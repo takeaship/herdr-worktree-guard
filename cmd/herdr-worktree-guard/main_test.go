@@ -44,6 +44,69 @@ func (r *recordingRunner) RunEnv(_ map[string]string, name string, args ...strin
 	return []byte{}, nil
 }
 
+func ownershipAgent(path, pane, workspace, sessionName, socket, agentSession string) herdr.Agent {
+	a := herdr.Agent{CWD: path, PaneID: pane, WorkspaceID: workspace, HerdrSession: sessionName, HerdrSocket: socket}
+	a.Session.Value = agentSession
+	return a
+}
+func ownershipWorkspace(path, id, sessionName, socket string) herdr.Workspace {
+	return herdr.Workspace{ID: id, HerdrSession: sessionName, HerdrSocket: socket, Worktree: &struct {
+		CheckoutPath string `json:"checkout_path"`
+	}{CheckoutPath: path}}
+}
+
+func TestCaptureOwnership(t *testing.T) {
+	path := t.TempDir()
+	tests := []struct {
+		name                                                        string
+		live                                                        herdr.Live
+		pane, socket                                                string
+		wantWorkspace, wantPane, wantSession, wantSocket, wantAgent string
+	}{
+		{name: "unrelated caller", live: herdr.Live{Available: true, Agents: []herdr.Agent{ownershipAgent(t.TempDir(), "caller-pane", "caller-workspace", "default", "/socket/caller", "caller-agent")}}, pane: "caller-pane", socket: "/socket/caller"},
+		{name: "outside Herdr unique agent", live: herdr.Live{Available: true, Agents: []herdr.Agent{ownershipAgent(path, "w2:p1", "w2", "other", "/socket/other", "agent-2")}}, wantWorkspace: "w2", wantPane: "w2:p1", wantSession: "other", wantSocket: "/socket/other", wantAgent: "agent-2"},
+		{name: "unique workspace", live: herdr.Live{Available: true, Workspaces: []herdr.Workspace{ownershipWorkspace(path, "w3", "third", "/socket/third")}}, wantWorkspace: "w3", wantSession: "third", wantSocket: "/socket/third"},
+		{name: "ambiguous cross-session", live: herdr.Live{Available: true, Agents: []herdr.Agent{ownershipAgent(path, "w1:p1", "w1", "one", "/socket/one", "a1"), ownershipAgent(path, "w1:p1", "w1", "two", "/socket/two", "a2")}}},
+		{name: "current pane disambiguates", live: herdr.Live{Available: true, Agents: []herdr.Agent{ownershipAgent(path, "w1:p1", "w1", "one", "/socket/one", "a1"), ownershipAgent(path, "w1:p1", "w1", "two", "/socket/two", "a2")}}, pane: "w1:p1", socket: "/socket/two", wantWorkspace: "w1", wantPane: "w1:p1", wantSession: "two", wantSocket: "/socket/two", wantAgent: "a2"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			entry := model.Entry{Worktree: path, WorkspaceID: "caller-workspace", PaneID: "caller-pane", HerdrSession: "caller", HerdrSocket: "/socket/caller"}
+			captureOwnership(&entry, tt.live, tt.pane, tt.socket)
+			if entry.WorkspaceID != tt.wantWorkspace || entry.PaneID != tt.wantPane || entry.HerdrSession != tt.wantSession || entry.HerdrSocket != tt.wantSocket || entry.AgentSession != tt.wantAgent {
+				t.Fatalf("unexpected ownership: %#v", entry)
+			}
+		})
+	}
+}
+
+type brokenSessionRunner struct{}
+
+func (brokenSessionRunner) Run(name string, args ...string) ([]byte, error) {
+	return brokenSessionRunner{}.RunEnv(nil, name, args...)
+}
+func (brokenSessionRunner) RunEnv(_ map[string]string, _ string, args ...string) ([]byte, error) {
+	switch strings.Join(args, " ") {
+	case "session list --json":
+		return []byte(`{"sessions":[{"name":"broken","running":true,"socket_path":"/socket/broken"}]}`), nil
+	case "workspace list":
+		return []byte(`{"result":{"workspaces":[]}}`), nil
+	default:
+		return nil, errors.New("session socket unavailable")
+	}
+}
+func TestDoctorFailsForUnqueryableRunningSession(t *testing.T) {
+	s := store.Store{Dir: t.TempDir()}
+	out := &bytes.Buffer{}
+	a := app{out: out, err: &bytes.Buffer{}, store: s, storeDir: s.Dir, herdr: herdr.Client{Run: brokenSessionRunner{}}, now: time.Now}
+	if err := a.doctor(nil); err == nil {
+		t.Fatal("doctor accepted broken running session")
+	}
+	if !strings.Contains(out.String(), "Herdr sessions: ERROR") {
+		t.Fatalf("missing diagnosis: %s", out.String())
+	}
+}
+
 func TestTrackUnlocksWhenStateSaveFails(t *testing.T) {
 	r := &recordingRunner{}
 	saveErr := errors.New("state save failed")
